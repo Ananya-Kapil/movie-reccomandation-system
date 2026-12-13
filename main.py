@@ -3,120 +3,131 @@ from recommender import (
     recommend_for_user,
     recommend_by_svd,
     recommend_hybrid,
-    generate_candidates
+    generate_candidates,
+    show_user_profile
 )
 
 
-print("=" * 40)
-print("🎬 CineMatch")
-print("=" * 40)
+def get_user_id():
+    while True:
+        try:
+            user_id = int(input("\nEnter User ID: "))
+
+            if user_id <= 0:
+                print("Please enter a valid positive User ID.")
+                continue
+
+            return user_id
+
+        except ValueError:
+            print("Invalid input! Enter a numeric User ID.")
 
 
-while True:
+def get_movie_name():
+    while True:
+        movie = input("\nEnter a movie name: ").strip()
 
-    print("\n1. Recommend movies by movie")
-    print("2. Recommend movies for user")
-    print("3. SVD recommendations")
-    print("4. Hybrid recommendations")
-    print("5. Generate candidates")
-    print("6. Exit")
+        if movie:
+            return movie
 
-    choice = input("\nChoose an option: ")
+        print("Movie name cannot be empty.")
 
 
-    # ======================================
-    # CONTENT-BASED
-    # ======================================
-
-    if choice == "1":
-
-        movie = input(
-            "\nEnter a movie name: "
-        )
-
-        recommend_by_movie(movie)
+def pause():
+    input("\nPress Enter to return to the main menu...")
 
 
-    # ======================================
-    # COLLABORATIVE FILTERING
-    # ======================================
+def main():
 
-    elif choice == "2":
+    print("=" * 45)
+    print("🎬 CineMatch")
+    print("Movie Recommendation System")
+    print("=" * 45)
 
-        user_id = int(
-            input("\nEnter User ID: ")
-        )
+    while True:
 
-        recommend_for_user(user_id)
+        print("\n========== MAIN MENU ==========")
+        print("1. Recommend movies by movie")
+        print("2. Recommend movies for user")
+        print("3. SVD recommendations")
+        print("4. Hybrid recommendations")
+        print("5. Generate candidates")
+        print("6. View personalized user profile")
+        print("7. Exit")
+        print("===============================")
+
+        choice = input("\nChoose an option (1-7): ").strip()
+
+        try:
+
+            if choice == "1":
+
+                movie = get_movie_name()
+                recommend_by_movie(movie)
+                pause()
+
+            elif choice == "2":
+
+                user_id = get_user_id()
+                recommend_for_user(user_id)
+                pause()
+
+            elif choice == "3":
+
+                user_id = get_user_id()
+                recommend_by_svd(user_id)
+                pause()
+
+            elif choice == "4":
+
+                user_id = get_user_id()
+                movie = get_movie_name()
+
+                recommend_hybrid(
+                    user_id,
+                    movie
+                )
+
+                pause()
+
+            elif choice == "5":
+
+                user_id = get_user_id()
+                movie = get_movie_name()
+
+                generate_candidates(
+                    user_id,
+                    movie
+                )
+
+                pause()
+
+            elif choice == "6":
+
+                user_id = get_user_id()
+                show_user_profile(user_id)
+                pause()
+
+            elif choice == "7":
+
+                print("\nThanks for using CineMatch! 🎬")
+                print("Goodbye! 👋")
+                break
+
+            else:
+
+                print("\n❌ Invalid option! Please choose 1-7.")
+
+        except KeyboardInterrupt:
+
+            print("\n\nOperation cancelled.")
+            pause()
+
+        except Exception as error:
+
+            print(f"\n❌ Something went wrong: {error}")
+            pause()
 
 
-    # ======================================
-    # SVD
-    # ======================================
-
-    elif choice == "3":
-
-        user_id = int(
-            input("\nEnter User ID: ")
-        )
-
-        recommend_by_svd(user_id)
-
-
-    # ======================================
-    # HYBRID
-    # ======================================
-
-    elif choice == "4":
-
-        user_id = int(
-            input("\nEnter User ID: ")
-        )
-
-        movie = input(
-            "\nEnter a movie you like: "
-        )
-
-        recommend_hybrid(
-            user_id,
-            movie
-        )
-
-
-    # ======================================
-    # CANDIDATE GENERATION
-    # ======================================
-
-    elif choice == "5":
-
-        user_id = int(
-            input("\nEnter User ID: ")
-        )
-
-        movie = input(
-            "\nEnter a movie you like: "
-        )
-
-        generate_candidates(
-            user_id,
-            movie
-        )
-
-
-    # ======================================
-    # EXIT
-    # ======================================
-
-    elif choice == "6":
-
-        print("\nGoodbye! 👋")
-        break
-
-
-    # ======================================
-    # INVALID OPTION
-    # ======================================
-
-    else:
-
-        print("\n❌ Invalid option!")
+if __name__ == "__main__":
+    main()
