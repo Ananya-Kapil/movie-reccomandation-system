@@ -9,6 +9,25 @@ from surprise import Dataset, Reader, SVD
 
 
 # --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
+
+CONTENT_WEIGHT = 0.05
+COLLAB_WEIGHT = 0.20
+SVD_WEIGHT = 0.60
+GENRE_WEIGHT = 0.15
+
+SVD_FACTORS = 50
+SVD_EPOCHS = 20
+SVD_LEARNING_RATE = 0.005
+SVD_REGULARIZATION = 0.02
+SVD_RANDOM_STATE = 42
+
+MAX_SIMILAR_USERS = 50
+MIN_COLLAB_SUPPORT = 3
+
+
+# --------------------------------------------------
 # LOAD DATA
 # --------------------------------------------------
 
@@ -58,11 +77,8 @@ rating_matrix = ratings.pivot_table(
     fill_value=0
 )
 
-# Calculate each user's average rating.
 user_mean_ratings = ratings.groupby("userId")["rating"].mean()
 
-# Center ratings around each user's average.
-# Missing ratings remain zero.
 centered_matrix = rating_matrix.sub(
     user_mean_ratings,
     axis=0
@@ -73,10 +89,8 @@ centered_matrix = centered_matrix.where(
     0
 )
 
-# Calculate similarity using centered ratings.
 user_similarity = cosine_similarity(centered_matrix.values)
 
-# Remove self-similarity.
 np.fill_diagonal(user_similarity, 0)
 
 
@@ -94,11 +108,11 @@ dataset = Dataset.load_from_df(
 trainset = dataset.build_full_trainset()
 
 svd_model = SVD(
-    n_factors=50,
-    n_epochs=20,
-    lr_all=0.005,
-    reg_all=0.02,
-    random_state=42
+    n_factors=SVD_FACTORS,
+    n_epochs=SVD_EPOCHS,
+    lr_all=SVD_LEARNING_RATE,
+    reg_all=SVD_REGULARIZATION,
+    random_state=SVD_RANDOM_STATE
 )
 
 svd_model.fit(trainset)
@@ -118,10 +132,8 @@ def _find_movie(movie_name):
         return None
 
     query = movie_name.strip().lower()
-
     titles = movies["title"].astype(str)
 
-    # Exact match first.
     exact_matches = movies[
         titles.str.lower() == query
     ]
@@ -131,14 +143,11 @@ def _find_movie(movie_name):
 
     if not exact_matches.empty:
         matches = exact_matches
-
     else:
-        # Titles beginning with the search query.
         matches = movies[
             titles.str.lower().str.startswith(query, na=False)
         ]
 
-        # If no starting match, search anywhere.
         if matches.empty:
             matches = movies[
                 titles.str.contains(
@@ -154,11 +163,7 @@ def _find_movie(movie_name):
         return None
 
     matches = matches.copy()
-
-    matches["_length"] = (
-        matches["title"].astype(str).str.len()
-    )
-
+    matches["_length"] = matches["title"].astype(str).str.len()
     matches = matches.sort_values("_length")
 
     total = len(matches)
@@ -231,6 +236,18 @@ def _print_recommendations(results, score_name="Score"):
             print(f"{number}. {row['title']}")
 
 
+def _normalize_scores(series):
+    """Normalize a score series between 0 and 1."""
+
+    minimum = series.min()
+    maximum = series.max()
+
+    if maximum > minimum:
+        return (series - minimum) / (maximum - minimum)
+
+    return pd.Series(0.0, index=series.index)
+
+
 # --------------------------------------------------
 # SVD SCORING
 # --------------------------------------------------
@@ -256,38 +273,24 @@ def _svd_scores(user_id, candidate_ids=None):
     predictions = {}
 
     for movie_id in candidate_ids:
-        prediction = svd_model.predict(
+        predictions[movie_id] = svd_model.predict(
             user_id,
             movie_id
         ).est
-
-        predictions[movie_id] = prediction
 
     return predictions
 
 
 # --------------------------------------------------
-# IMPROVED COLLABORATIVE FILTERING
+# COLLABORATIVE FILTERING SCORING
 # --------------------------------------------------
 
 def _collaborative_scores(user_id, candidate_ids=None):
-    """
-    Predict ratings using similar users.
-
-    Improvements:
-    - Uses mean-centered ratings.
-    - Excludes the target user's own ratings.
-    - Uses the 50 most similar positive-similarity users.
-    - Requires at least 3 supporting ratings.
-    - Adjusts predictions using the target user's average rating.
-    - Keeps predictions between 0.5 and 5.0.
-    """
+    """Predict ratings using similar users and mean-centered ratings."""
 
     user_position = rating_matrix.index.get_loc(user_id)
-
     similarities = user_similarity[user_position]
 
-    # Get similar users, highest similarity first.
     similar_positions = np.argsort(similarities)[::-1]
 
     similar_users = []
@@ -308,7 +311,7 @@ def _collaborative_scores(user_id, candidate_ids=None):
             (other_user_id, float(similarity))
         )
 
-        if len(similar_users) >= 50:
+        if len(similar_users) >= MAX_SIMILAR_USERS:
             break
 
     if not similar_users:
@@ -362,8 +365,10 @@ def _collaborative_scores(user_id, candidate_ids=None):
             similarity_sum += similarity
             support_count += 1
 
-        # Avoid unreliable predictions from too few users.
-        if support_count < 3 or similarity_sum == 0:
+        if (
+            support_count < MIN_COLLAB_SUPPORT
+            or similarity_sum == 0
+        ):
             continue
 
         predicted_rating = (
@@ -371,11 +376,9 @@ def _collaborative_scores(user_id, candidate_ids=None):
             + weighted_deviation / similarity_sum
         )
 
-        predicted_rating = float(
+        scores[movie_id] = float(
             np.clip(predicted_rating, 0.5, 5.0)
         )
-
-        scores[movie_id] = predicted_rating
 
     return scores
 
@@ -516,7 +519,6 @@ def recommend_by_movie(movie_name, top_n=10):
         return
 
     scores = movie_similarity[movie_position]
-
     ranked_positions = np.argsort(scores)[::-1]
 
     selected_movie_id = movies.iloc[
@@ -573,7 +575,6 @@ def recommend_for_user(user_id, top_n=10):
     )
 
     top_items = ranked[:top_n]
-
     score_lookup = dict(top_items)
 
     results = _movie_details(
@@ -616,7 +617,6 @@ def recommend_by_svd(user_id, top_n=10):
     )
 
     top_items = ranked[:top_n]
-
     score_lookup = dict(top_items)
 
     results = _movie_details(
@@ -730,24 +730,16 @@ def recommend_hybrid(user_id, movie_name, top_n=10):
         "Collaborative",
         "SVD"
     ]:
+        candidate_movies[column] = _normalize_scores(
+            candidate_movies[column]
+        )
 
-        minimum = candidate_movies[column].min()
-        maximum = candidate_movies[column].max()
-
-        if maximum > minimum:
-            candidate_movies[column] = (
-                candidate_movies[column] - minimum
-            ) / (maximum - minimum)
-
-        else:
-            candidate_movies[column] = 0.0
-
-    # Hybrid weighted scoring.
+    # Tuned four-component hybrid scoring.
     candidate_movies["Hybrid Score"] = (
-        0.10 * candidate_movies["Content"]
-        + 0.25 * candidate_movies["Collaborative"]
-        + 0.45 * candidate_movies["SVD"]
-        + 0.20 * candidate_movies["Genre Preference"]
+        CONTENT_WEIGHT * candidate_movies["Content"]
+        + COLLAB_WEIGHT * candidate_movies["Collaborative"]
+        + SVD_WEIGHT * candidate_movies["SVD"]
+        + GENRE_WEIGHT * candidate_movies["Genre Preference"]
     )
 
     results = candidate_movies.sort_values(
@@ -788,6 +780,7 @@ def generate_candidates(
 
     if (
         not isinstance(candidate_limit, int)
+        or isinstance(candidate_limit, bool)
         or candidate_limit <= 0
     ):
         print("Candidate limit must be a positive integer.")
@@ -898,3 +891,6 @@ def generate_candidates(
         print(f"...and {len(candidate_ids) - 10} more.")
 
     return candidate_ids
+
+
+

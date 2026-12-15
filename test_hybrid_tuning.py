@@ -1,5 +1,8 @@
-import pandas as pd
+
+from pathlib import Path
+
 import numpy as np
+import pandas as pd
 
 from sklearn.model_selection import train_test_split
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -8,61 +11,79 @@ from sklearn.metrics.pairwise import cosine_similarity
 from surprise import Dataset, Reader, SVD
 
 
-# ==========================================
-# CONFIG
-# ==========================================
+# ==================================================
+# CONFIGURATION
+# ==================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
 
 TOP_K = 10
 RANDOM_STATE = 42
+MAX_SIMILAR_USERS = 50
+MIN_SUPPORT = 3
+
+# Content, Collaborative, SVD, Genre
+# Every configuration adds up to 1.0.
 
 WEIGHT_CONFIGS = [
-    (0.1, 0.2, 0.7),
-    (0.1, 0.3, 0.6),
-    (0.2, 0.1, 0.7),
-    (0.2, 0.2, 0.6),
-    (0.2, 0.3, 0.5),
-    (0.2, 0.4, 0.4),
-    (0.3, 0.3, 0.4),
+    (0.05, 0.20, 0.60, 0.15),
+    (0.05, 0.25, 0.55, 0.15),
+    (0.05, 0.30, 0.50, 0.15),
+    (0.10, 0.20, 0.55, 0.15),
+    (0.10, 0.25, 0.50, 0.15),
+    (0.10, 0.30, 0.45, 0.15),
+    (0.10, 0.25, 0.45, 0.20),
+    (0.05, 0.25, 0.50, 0.20),
+    (0.10, 0.20, 0.50, 0.20),
+    (0.05, 0.30, 0.45, 0.20),
 ]
 
 
-# ==========================================
+# ==================================================
 # LOAD DATA
-# ==========================================
+# ==================================================
 
-movies = pd.read_csv("data/movies.csv")
-ratings = pd.read_csv("data/ratings.csv")
-
-print("\n📂 Data loaded")
-
-
-# ==========================================
-# CONTENT MODEL
-# ==========================================
+movies = pd.read_csv(DATA_DIR / "movies.csv").reset_index(drop=True)
+ratings = pd.read_csv(DATA_DIR / "ratings.csv")
 
 movies["genres"] = movies["genres"].fillna("")
+movies["title"] = movies["title"].fillna("Unknown")
 
-tfidf = TfidfVectorizer()
+ratings = ratings[
+    ratings["movieId"].isin(movies["movieId"])
+].copy()
+
+if ratings.empty:
+    raise ValueError("No matching movie ratings found.")
+
+if ratings.duplicated(["userId", "movieId"]).any():
+    raise ValueError("Duplicate userId/movieId ratings found.")
+
+print("\nData loaded successfully!")
+
+
+# ==================================================
+# CONTENT MODEL
+# ==================================================
+
+tfidf = TfidfVectorizer(token_pattern=r"[^|]+")
 
 genre_matrix = tfidf.fit_transform(
     movies["genres"]
 )
 
-movie_similarity = cosine_similarity(
-    genre_matrix
-)
+movie_similarity = cosine_similarity(genre_matrix)
 
-movie_id_to_index = dict(
-    zip(
-        movies["movieId"],
-        movies.index
-    )
-)
+movie_id_to_index = {
+    movie_id: index
+    for index, movie_id in enumerate(movies["movieId"])
+}
 
 
-# ==========================================
+# ==================================================
 # TRAIN / TEST SPLIT
-# ==========================================
+# ==================================================
 
 train_data, test_data = train_test_split(
     ratings,
@@ -70,27 +91,18 @@ train_data, test_data = train_test_split(
     random_state=RANDOM_STATE
 )
 
-print(
-    f"Train ratings: {len(train_data)}"
-)
-
-print(
-    f"Test ratings:  {len(test_data)}"
-)
+print("Training ratings:", len(train_data))
+print("Testing ratings:", len(test_data))
 
 
-# ==========================================
-# SVD MODEL
-# ==========================================
+# ==================================================
+# TRAIN SVD
+# ==================================================
 
-reader = Reader(
-    rating_scale=(0.5, 5.0)
-)
+reader = Reader(rating_scale=(0.5, 5.0))
 
 train_dataset = Dataset.load_from_df(
-    train_data[
-        ["userId", "movieId", "rating"]
-    ],
+    train_data[["userId", "movieId", "rating"]],
     reader
 )
 
@@ -100,199 +112,287 @@ svd_model = SVD(
     n_factors=50,
     n_epochs=20,
     lr_all=0.005,
-    reg_all=0.02
+    reg_all=0.02,
+    random_state=RANDOM_STATE
 )
 
 svd_model.fit(trainset)
 
-print("\n✅ SVD model trained!")
+print("\nSVD model trained!")
 
 
-# ==========================================
-# USER RATING MATRIX
-# ==========================================
+# ==================================================
+# COLLABORATIVE FILTERING MODEL
+# ==================================================
 
 rating_matrix = train_data.pivot_table(
     index="userId",
     columns="movieId",
-    values="rating"
+    values="rating",
+    fill_value=0
 )
 
-rating_matrix_filled = rating_matrix.fillna(0)
+user_mean_ratings = train_data.groupby(
+    "userId"
+)["rating"].mean()
+
+centered_matrix = rating_matrix.sub(
+    user_mean_ratings,
+    axis=0
+)
+
+centered_matrix = centered_matrix.where(
+    rating_matrix != 0,
+    0
+)
 
 user_similarity = cosine_similarity(
-    rating_matrix_filled
+    centered_matrix.values
 )
+
+np.fill_diagonal(user_similarity, 0)
+
+user_ids = rating_matrix.index.to_numpy()
 
 user_index_map = {
     user_id: index
-    for index, user_id
-    in enumerate(rating_matrix.index)
+    for index, user_id in enumerate(user_ids)
 }
 
-
-# ==========================================
-# USER HISTORY
-# ==========================================
-
 train_movies_by_user = (
-    train_data
-    .groupby("userId")["movieId"]
+    train_data.groupby("userId")["movieId"]
     .apply(set)
     .to_dict()
 )
 
+print("Users prepared:", len(user_ids))
 
-# ==========================================
-# TEST RELEVANT MOVIES
-# ==========================================
+
+# ==================================================
+# NORMALIZATION
+# ==================================================
+
+def normalize_scores(scores):
+
+    if not scores:
+        return {}
+
+    values = np.array(
+        list(scores.values()),
+        dtype=float
+    )
+
+    minimum = values.min()
+    maximum = values.max()
+
+    if maximum <= minimum:
+        return {
+            key: 0.0
+            for key in scores
+        }
+
+    return {
+        key: float((value - minimum) / (maximum - minimum))
+        for key, value in scores.items()
+    }
+
+
+# ==================================================
+# COLLABORATIVE SCORES
+# ==================================================
+
+def get_collaborative_scores(user_id, candidate_ids):
+
+    if user_id not in user_index_map:
+        return {}
+
+    user_position = user_index_map[user_id]
+
+    similarities = user_similarity[user_position]
+
+    similar_positions = np.argsort(similarities)[::-1]
+
+    similar_users = []
+
+    for position in similar_positions:
+
+        similarity = float(similarities[position])
+
+        if similarity <= 0:
+            continue
+
+        other_user_id = user_ids[position]
+
+        if other_user_id == user_id:
+            continue
+
+        similar_users.append(
+            (other_user_id, similarity)
+        )
+
+        if len(similar_users) >= MAX_SIMILAR_USERS:
+            break
+
+    if not similar_users:
+        return {}
+
+    target_mean = float(
+        user_mean_ratings.loc[user_id]
+    )
+
+    scores = {}
+
+    for movie_id in candidate_ids:
+
+        if movie_id not in rating_matrix.columns:
+            continue
+
+        weighted_deviation = 0.0
+        similarity_sum = 0.0
+        support_count = 0
+
+        for other_user_id, similarity in similar_users:
+
+            rating = rating_matrix.at[
+                other_user_id,
+                movie_id
+            ]
+
+            if rating <= 0:
+                continue
+
+            other_mean = float(
+                user_mean_ratings.loc[other_user_id]
+            )
+
+            deviation = float(rating) - other_mean
+
+            weighted_deviation += similarity * deviation
+            similarity_sum += similarity
+            support_count += 1
+
+        if support_count < MIN_SUPPORT:
+            continue
+
+        if similarity_sum == 0:
+            continue
+
+        prediction = (
+            target_mean
+            + weighted_deviation / similarity_sum
+        )
+
+        scores[movie_id] = float(
+            np.clip(prediction, 0.5, 5.0)
+        )
+
+    return scores
+
+
+# ==================================================
+# GENRE PROFILE
+# ==================================================
+
+def get_genre_profile(user_id):
+
+    user_ratings = train_data[
+        train_data["userId"] == user_id
+    ].merge(
+        movies[["movieId", "genres"]],
+        on="movieId",
+        how="inner"
+    )
+
+    if user_ratings.empty:
+        return {}
+
+    genre_rows = []
+
+    for _, row in user_ratings.iterrows():
+
+        genres = [
+            genre
+            for genre in str(row["genres"]).split("|")
+            if genre and genre != "(no genres listed)"
+        ]
+
+        for genre in genres:
+            genre_rows.append({
+                "genre": genre,
+                "rating": float(row["rating"])
+            })
+
+    if not genre_rows:
+        return {}
+
+    genre_ratings = (
+        pd.DataFrame(genre_rows)
+        .groupby("genre")["rating"]
+        .mean()
+    )
+
+    profile = (
+        (genre_ratings - 2.5) / 2.5
+    ).clip(0, 1)
+
+    return profile.to_dict()
+
+
+def get_genre_scores(user_id, candidate_ids):
+
+    profile = get_genre_profile(user_id)
+
+    scores = {}
+
+    candidate_movies = movies[
+        movies["movieId"].isin(candidate_ids)
+    ]
+
+    for _, movie in candidate_movies.iterrows():
+
+        genres = [
+            genre
+            for genre in str(movie["genres"]).split("|")
+            if genre and genre != "(no genres listed)"
+        ]
+
+        if not genres or not profile:
+            scores[movie["movieId"]] = 0.0
+            continue
+
+        scores[movie["movieId"]] = float(
+            np.mean([
+                profile.get(genre, 0.0)
+                for genre in genres
+            ])
+        )
+
+    return scores
+
+
+# ==================================================
+# PREPARE EVALUATION USERS
+# ==================================================
 
 test_relevant_by_user = {}
 
 for user_id, group in test_data.groupby("userId"):
 
-    relevant_movies = set(
+    relevant = set(
         group[
-            group["rating"] >= 4
+            group["rating"] >= 4.0
         ]["movieId"]
     )
 
-    if relevant_movies:
+    if relevant:
+        test_relevant_by_user[user_id] = relevant
 
-        test_relevant_by_user[user_id] = (
-            relevant_movies
-        )
-
-
-# ==========================================
-# SIMILAR USERS
-# ==========================================
-
-similar_users_cache = {}
-
-
-def get_similar_users(user_id):
-
-    if user_id in similar_users_cache:
-        return similar_users_cache[user_id]
-
-    if user_id not in user_index_map:
-        return []
-
-    user_index = user_index_map[user_id]
-
-    similarities = list(
-        enumerate(
-            user_similarity[user_index]
-        )
-    )
-
-    similarities.sort(
-        key=lambda x: x[1],
-        reverse=True
-    )
-
-    similar_users = []
-
-    for index, similarity_score in similarities:
-
-        similar_user_id = rating_matrix.index[
-            index
-        ]
-
-        if similar_user_id == user_id:
-            continue
-
-        similar_users.append(
-            (
-                similar_user_id,
-                similarity_score
-            )
-        )
-
-        if len(similar_users) == 5:
-            break
-
-    similar_users_cache[user_id] = (
-        similar_users
-    )
-
-    return similar_users
-
-
-# ==========================================
-# COLLABORATIVE SCORES
-# ==========================================
-
-def get_collaborative_scores(
-    user_id,
-    rated_movies
-):
-
-    scores = {}
-
-    similar_users = get_similar_users(
-        user_id
-    )
-
-    for similar_user_id, similarity_score in similar_users:
-
-        similar_user_ratings = train_data[
-            train_data["userId"]
-            == similar_user_id
-        ]
-
-        for _, row in similar_user_ratings.iterrows():
-
-            movie_id = row["movieId"]
-            rating = row["rating"]
-
-            if movie_id in rated_movies:
-                continue
-
-            if rating < 4:
-                continue
-
-            score = (
-                similarity_score
-                * rating
-            )
-
-            scores[movie_id] = (
-                scores.get(movie_id, 0)
-                + score
-            )
-
-    if not scores:
-        return {}
-
-    max_score = max(
-        scores.values()
-    )
-
-    if max_score > 0:
-
-        scores = {
-            movie_id: score / max_score
-            for movie_id, score
-            in scores.items()
-        }
-
-    return scores
-
-
-# ==========================================
-# PREPARE USERS
-# ==========================================
 
 evaluation_users = []
 
 for user_id, relevant_movies in test_relevant_by_user.items():
 
     if user_id not in train_movies_by_user:
-        continue
-
-    if user_id not in user_index_map:
         continue
 
     user_train = train_data[
@@ -302,269 +402,311 @@ for user_id, relevant_movies in test_relevant_by_user.items():
     if user_train.empty:
         continue
 
-    # Highest-rated movie from training data
-    reference_row = (
-        user_train
-        .sort_values(
-            "rating",
-            ascending=False
-        )
-        .iloc[0]
-    )
+    # Highest-rated training movie acts as the
+    # reference movie for content recommendations.
 
-    reference_movie_id = (
-        reference_row["movieId"]
-    )
+    reference_row = user_train.sort_values(
+        ["rating", "movieId"],
+        ascending=[False, True]
+    ).iloc[0]
+
+    reference_movie_id = reference_row["movieId"]
 
     if reference_movie_id not in movie_id_to_index:
         continue
 
-    reference_index = movie_id_to_index[
-        reference_movie_id
-    ]
-
-    rated_movies = train_movies_by_user[
-        user_id
-    ]
-
-    collaborative_scores = (
-        get_collaborative_scores(
-            user_id,
-            rated_movies
-        )
-    )
-
-    evaluation_users.append(
-        {
-            "user_id": user_id,
-            "relevant_movies": relevant_movies,
-            "rated_movies": rated_movies,
-            "reference_index": reference_index,
-            "collaborative_scores":
-                collaborative_scores
-        }
-    )
+    evaluation_users.append({
+        "user_id": user_id,
+        "relevant_movies": relevant_movies,
+        "rated_movies": train_movies_by_user[user_id],
+        "reference_index": movie_id_to_index[
+            reference_movie_id
+        ]
+    })
 
 
-print(
-    f"\n👥 Users prepared: "
-    f"{len(evaluation_users)}"
-)
+print("\nEvaluation users:", len(evaluation_users))
 
 
-# ==========================================
-# PRE-COMPUTE SCORES
-# ==========================================
+# ==================================================
+# PRE-COMPUTE FOUR COMPONENT SCORES
+# ==================================================
 
-print(
-    "\n⚙️ Pre-computing movie scores..."
-)
+print("\nPre-computing recommendation scores...")
 
-all_movie_ids = list(
-    movie_id_to_index.keys()
-)
+all_movie_ids = movies["movieId"].tolist()
 
 base_scores = {}
-
 
 for user_data in evaluation_users:
 
     user_id = user_data["user_id"]
+    rated_movies = user_data["rated_movies"]
+    reference_index = user_data["reference_index"]
 
-    rated_movies = user_data[
-        "rated_movies"
+    reference_movie_id = movies.iloc[
+        reference_index
+    ]["movieId"]
+
+    candidate_ids = [
+        movie_id
+        for movie_id in all_movie_ids
+        if movie_id not in rated_movies
+        and movie_id != reference_movie_id
     ]
 
-    reference_index = user_data[
-        "reference_index"
-    ]
+    if not candidate_ids:
+        continue
 
-    collaborative_scores = user_data[
-        "collaborative_scores"
-    ]
+    # Content scores
 
-    scores = []
-
-    for movie_id in all_movie_ids:
-
-        if movie_id in rated_movies:
-            continue
-
-        movie_index = movie_id_to_index[
-            movie_id
-        ]
-
-        # Content score
-        content_score = movie_similarity[
-            reference_index,
-            movie_index
-        ]
-
-        # SVD score
-        svd_prediction = svd_model.predict(
-            user_id,
-            movie_id
+    content_raw = {
+        movie_id: float(
+            movie_similarity[
+                reference_index,
+                movie_id_to_index[movie_id]
+            ]
         )
+        for movie_id in candidate_ids
+    }
 
-        svd_score = (
-            svd_prediction.est / 5
+    # Collaborative scores
+
+    collaborative_raw = get_collaborative_scores(
+        user_id,
+        candidate_ids
+    )
+
+    collaborative_complete = {
+        movie_id: collaborative_raw.get(movie_id, 0.0)
+        for movie_id in candidate_ids
+    }
+
+    # SVD scores
+
+    svd_raw = {
+        movie_id: float(
+            svd_model.predict(user_id, movie_id).est
         )
+        for movie_id in candidate_ids
+    }
 
-        # Collaborative score
-        collaborative_score = (
-            collaborative_scores.get(
-                movie_id,
-                0
-            )
+    # Genre preference scores
+
+    genre_raw = get_genre_scores(
+        user_id,
+        candidate_ids
+    )
+
+    # Normalize three signals to 0-1.
+    # Genre preference is already between 0 and 1.
+
+    content_norm = normalize_scores(content_raw)
+
+    collaborative_norm = normalize_scores(
+        collaborative_complete
+    )
+
+    svd_norm = normalize_scores(svd_raw)
+
+    base_scores[user_id] = {
+        movie_id: (
+            content_norm.get(movie_id, 0.0),
+            collaborative_norm.get(movie_id, 0.0),
+            svd_norm.get(movie_id, 0.0),
+            genre_raw.get(movie_id, 0.0)
         )
-
-        scores.append(
-            (
-                movie_id,
-                content_score,
-                collaborative_score,
-                svd_score
-            )
-        )
-
-    base_scores[user_id] = scores
+        for movie_id in candidate_ids
+    }
 
 
-# ==========================================
-# TEST WEIGHTS
-# ==========================================
+# ==================================================
+# NDCG CALCULATION
+# ==================================================
+
+def calculate_ndcg(top_movies, relevant_movies):
+
+    relevance = np.array([
+        1.0 if movie_id in relevant_movies else 0.0
+        for movie_id in top_movies
+    ])
+
+    discounts = 1 / np.log2(
+        np.arange(2, len(relevance) + 2)
+    )
+
+    dcg = np.sum(relevance * discounts)
+
+    ideal_hits = min(
+        len(relevant_movies),
+        TOP_K
+    )
+
+    if ideal_hits == 0:
+        return 0.0
+
+    ideal_discounts = 1 / np.log2(
+        np.arange(2, ideal_hits + 2)
+    )
+
+    idcg = np.sum(ideal_discounts)
+
+    return float(dcg / idcg) if idcg > 0 else 0.0
+
+
+# ==================================================
+# TEST WEIGHT CONFIGURATIONS
+# ==================================================
 
 results = []
 
-print(
-    "\n🚀 Testing weight configurations..."
-)
+print("\nTesting four-component configurations...")
 
-
-for content_weight, collab_weight, svd_weight in WEIGHT_CONFIGS:
+for (
+    content_weight,
+    collab_weight,
+    svd_weight,
+    genre_weight
+) in WEIGHT_CONFIGS:
 
     precisions = []
     recalls = []
+    ndcgs = []
 
     print(
-        f"\nTesting: "
-        f"Content={content_weight}, "
+        f"\nTesting: Content={content_weight}, "
         f"Collab={collab_weight}, "
-        f"SVD={svd_weight}"
+        f"SVD={svd_weight}, "
+        f"Genre={genre_weight}"
     )
 
     for user_data in evaluation_users:
 
         user_id = user_data["user_id"]
 
-        relevant_movies = user_data[
-            "relevant_movies"
-        ]
+        if user_id not in base_scores:
+            continue
+
+        relevant_movies = user_data["relevant_movies"]
+
+        user_scores = base_scores[user_id]
 
         recommendations = []
 
-        for (
-            movie_id,
-            content_score,
-            collaborative_score,
-            svd_score
-        ) in base_scores[user_id]:
+        for movie_id, components in user_scores.items():
+
+            (
+                content_score,
+                collaborative_score,
+                svd_score,
+                genre_score
+            ) = components
 
             hybrid_score = (
-                content_weight
-                * content_score
-                +
-                collab_weight
-                * collaborative_score
-                +
-                svd_weight
-                * svd_score
+                content_weight * content_score
+                + collab_weight * collaborative_score
+                + svd_weight * svd_score
+                + genre_weight * genre_score
             )
 
             recommendations.append(
-                (
-                    movie_id,
-                    hybrid_score
-                )
+                (movie_id, hybrid_score)
             )
 
         recommendations.sort(
-            key=lambda x: x[1],
+            key=lambda item: item[1],
             reverse=True
         )
 
         top_movies = [
             movie_id
-            for movie_id, score
-            in recommendations[:TOP_K]
+            for movie_id, score in recommendations[:TOP_K]
         ]
 
+        if not top_movies:
+            continue
+
         hits = len(
-            set(top_movies)
-            & relevant_movies
+            set(top_movies) & relevant_movies
         )
 
-        precision = (
-            hits / TOP_K
-        )
-
-        recall = (
-            hits
-            / len(relevant_movies)
-        )
-
-        precisions.append(
-            precision
-        )
+        precisions.append(hits / TOP_K)
 
         recalls.append(
-            recall
+            hits / len(relevant_movies)
         )
 
-    avg_precision = np.mean(
-        precisions
-    )
-
-    avg_recall = np.mean(
-        recalls
-    )
-
-    results.append(
-        (
-            content_weight,
-            collab_weight,
-            svd_weight,
-            avg_precision,
-            avg_recall
+        ndcgs.append(
+            calculate_ndcg(
+                top_movies,
+                relevant_movies
+            )
         )
-    )
+
+    results.append({
+        "Content Weight": content_weight,
+        "Collaborative Weight": collab_weight,
+        "SVD Weight": svd_weight,
+        "Genre Weight": genre_weight,
+        "Precision@10": np.mean(precisions) if precisions else 0,
+        "Recall@10": np.mean(recalls) if recalls else 0,
+        "NDCG@10": np.mean(ndcgs) if ndcgs else 0,
+        "Users Evaluated": len(precisions)
+    })
 
 
-# ==========================================
+# ==================================================
 # FINAL RESULTS
-# ==========================================
+# ==================================================
 
-results_df = pd.DataFrame(
-    results,
-    columns=[
-        "Content Weight",
-        "Collaborative Weight",
-        "SVD Weight",
-        "Precision@10",
-        "Recall@10"
-    ]
+results_df = pd.DataFrame(results)
+
+results_df = results_df.sort_values(
+    by=["NDCG@10", "Recall@10", "Precision@10"],
+    ascending=False
 )
 
-
-print("\n")
-print("=" * 75)
-print("📊 HYBRID WEIGHT TUNING RESULTS")
-print("=" * 75)
+print("\n" + "=" * 100)
+print("CINEMATCH FOUR-COMPONENT HYBRID TUNING RESULTS")
+print("=" * 100)
 
 print(
     results_df.to_string(
-        index=False
+        index=False,
+        formatters={
+            "Content Weight": "{:.2f}".format,
+            "Collaborative Weight": "{:.2f}".format,
+            "SVD Weight": "{:.2f}".format,
+            "Genre Weight": "{:.2f}".format,
+            "Precision@10": "{:.4f}".format,
+            "Recall@10": "{:.4f}".format,
+            "NDCG@10": "{:.4f}".format
+        }
     )
 )
 
-print("=" * 75)
+print("=" * 100)
+
+best = results_df.iloc[0]
+
+print("\nBEST CONFIGURATION:")
+print(
+    f"Content:       {best['Content Weight']:.2f}\n"
+    f"Collaborative: {best['Collaborative Weight']:.2f}\n"
+    f"SVD:           {best['SVD Weight']:.2f}\n"
+    f"Genre:         {best['Genre Weight']:.2f}"
+)
+
+print(
+    f"\nPrecision@10: {best['Precision@10']:.4f}"
+    f"\nRecall@10:    {best['Recall@10']:.4f}"
+    f"\nNDCG@10:      {best['NDCG@10']:.4f}"
+)
+
+print(
+    "\nNote: The reference movie is the user's highest-rated "
+    "training movie. This is an offline evaluation proxy, "
+    "not an exact reproduction of a user-selected movie."
+)
+
+print("\nHybrid tuning completed!")
