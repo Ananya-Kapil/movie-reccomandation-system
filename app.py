@@ -5,17 +5,18 @@ import time
 import requests
 import pandas as pd
 import streamlit as st
-import recommender as rec
 
 from pathlib import Path
-from datetime import datetime, timedelta, timezone
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+import recommender as rec
+import database as db
 
-# ==================================================
-# 1. PAGE CONFIGURATION
-# ==================================================
+
+# ==========================================
+# PAGE CONFIGURATION
+# ==========================================
 
 st.set_page_config(
     page_title="CineMatch",
@@ -23,10 +24,15 @@ st.set_page_config(
     layout="wide"
 )
 
+db.initialize_database()
 
-# ==================================================
-# 2. TMDB CONFIGURATION
-# ==================================================
+if "logged_in_user" not in st.session_state:
+    st.session_state.logged_in_user = None
+
+
+# ==========================================
+# TMDB CONFIGURATION
+# ==========================================
 
 try:
     TMDB_API_KEY = st.secrets["TMDB_API_KEY"]
@@ -38,14 +44,13 @@ TMDB_IMAGE_URL = "https://image.tmdb.org/t/p/w500"
 BASE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = BASE_DIR / "data"
 CACHE_FILE = CACHE_DIR / "tmdb_cache.json"
-RATINGS_FILE = CACHE_DIR / "ratings.csv"
 
 CACHE_DIR.mkdir(exist_ok=True)
 
 
-# ==================================================
-# 3. HTTP SESSION WITH RETRIES
-# ==================================================
+# ==========================================
+# HTTP SESSION
+# ==========================================
 
 @st.cache_resource
 def get_http_session():
@@ -59,753 +64,886 @@ def get_http_session():
         status=3,
         backoff_factor=1,
         status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=frozenset(["GET"]),
+        allowed_methods=["GET"],
         respect_retry_after_header=True
     )
 
-    adapter = HTTPAdapter(
-        max_retries=retry_strategy,
-        pool_connections=10,
-        pool_maxsize=10
-    )
+    adapter = HTTPAdapter(max_retries=retry_strategy)
 
     session.mount("https://", adapter)
-
-    session.headers.update({
-        "User-Agent": "CineMatch/1.0"
-    })
+    session.mount("http://", adapter)
 
     return session
 
 
-# ==================================================
-# 4. CACHE MANAGEMENT
-# ==================================================
+http = get_http_session()
+
+
+# ==========================================
+# TMDB CACHE
+# ==========================================
 
 def load_cache():
 
-    if not CACHE_FILE.exists():
-        return {}
+    if CACHE_FILE.exists():
 
-    try:
-        with open(CACHE_FILE, "r", encoding="utf-8") as file:
-            return json.load(file)
+        try:
+            with open(CACHE_FILE, "r", encoding="utf-8") as file:
+                return json.load(file)
 
-    except (json.JSONDecodeError, OSError):
-        return {}
+        except (json.JSONDecodeError, OSError):
+            return {}
+
+    return {}
 
 
 def save_cache(cache):
 
-    temporary_file = CACHE_FILE.with_suffix(".tmp")
+    try:
+        with open(CACHE_FILE, "w", encoding="utf-8") as file:
+            json.dump(cache, file, indent=2)
 
-    with open(temporary_file, "w", encoding="utf-8") as file:
-        json.dump(cache, file, indent=2, ensure_ascii=False)
-
-    temporary_file.replace(CACHE_FILE)
+    except OSError:
+        pass
 
 
 movie_cache = load_cache()
 
 
-def cache_result(title, status, movie=None, message=None):
+def cache_result(key, data):
 
-    entry = {
-        "status": status,
-        "fetched_at": datetime.now(timezone.utc).isoformat()
+    movie_cache[key] = {
+        "data": data,
+        "timestamp": time.time()
     }
 
-    if movie is not None:
-        entry["movie"] = movie
-
-    if message is not None:
-        entry["message"] = message
-
-    movie_cache[title] = entry
     save_cache(movie_cache)
 
 
-# ==================================================
-# 5. IMPROVED TITLE NORMALIZATION
-# ==================================================
+# ==========================================
+# TITLE NORMALIZATION
+# ==========================================
 
 def normalize_title(title):
 
-    title = str(title).casefold().strip()
+    title = str(title).lower().strip()
+    title = re.sub(r"\s*\(\d{4}\)$", "", title)
+    title = re.sub(r"[^a-z0-9\s]", "", title)
 
-    # Handle titles such as:
-    # Shawshank Redemption, The
-    # Matrix, The
-    trailing_article = re.search(
-        r",\s*(the|a|an)$",
-        title
-    )
-
-    if trailing_article:
-        article = trailing_article.group(1)
-
-        title = (
-            article + " " +
-            title[:trailing_article.start()].strip()
-        )
-
-    # Ignore leading articles for comparison.
-    title = re.sub(
-        r"^(the|a|an)\s+",
-        "",
-        title
-    )
-
-    # Ignore punctuation and spaces.
-    return re.sub(r"[^a-z0-9]", "", title)
+    return " ".join(title.split())
 
 
-def get_search_titles(clean_title):
+def get_search_titles(title):
 
-    titles = [clean_title]
+    original = str(title).strip()
+    cleaned = re.sub(r"\s*\(\d{4}\)$", "", original)
 
-    # Convert "Shawshank Redemption, The"
-    # into "The Shawshank Redemption".
-    match = re.search(
-        r",\s*(the|a|an)$",
-        clean_title,
-        flags=re.IGNORECASE
-    )
+    titles = [cleaned]
+
+    match = re.match(r"^(.*),\s*(The|A|An)$", cleaned, re.I)
 
     if match:
-
-        article = match.group(1)
-
-        alternative = (
-            article + " " +
-            clean_title[:match.start()].strip()
+        titles.append(
+            f"{match.group(2)} {match.group(1)}"
         )
 
-        if alternative not in titles:
-            titles.append(alternative)
-
-    return titles
+    return list(dict.fromkeys(titles))
 
 
-# ==================================================
-# 6. TMDB MOVIE SEARCH
-# ==================================================
+# ==========================================
+# TMDB MOVIE LOOKUP
+# ==========================================
 
 def get_tmdb_movie(title):
 
     if not TMDB_API_KEY:
-        return {"error": "TMDb API key is missing."}
+        return None
 
-    cached = movie_cache.get(title)
+    cache_key = normalize_title(title)
+    cached = movie_cache.get(cache_key)
 
     if cached:
 
-        try:
-            saved_date = datetime.fromisoformat(
-                cached.get("fetched_at", "")
-            )
+        age = time.time() - cached.get("timestamp", 0)
+        cached_data = cached.get("data")
 
-            age = datetime.now(timezone.utc) - saved_date
+        if cached_data is not None:
+            return cached_data
 
-            if cached.get("status") == "success":
-                return cached["movie"]
-
-            if cached.get("status") == "not_found":
-                if age < timedelta(days=7):
-                    return None
-
-            if cached.get("status") == "error":
-                if age < timedelta(minutes=10):
-                    return {
-                        "error": cached.get(
-                            "message",
-                            "Temporary API error"
-                        )
-                    }
-
-        except (ValueError, TypeError, KeyError):
-            pass
-
-    match = re.search(r"\((\d{4})\)\s*$", title)
-
-    expected_year = match.group(1) if match else None
-
-    clean_title = re.sub(
-        r"\s*\(\d{4}\)\s*$",
-        "",
-        title
-    ).strip()
-
-    search_titles = get_search_titles(clean_title)
-
-    session = get_http_session()
-
-    def search_tmdb(query, year=None):
-
-        params = {
-            "api_key": TMDB_API_KEY,
-            "query": query,
-            "include_adult": "false"
-        }
-
-        if year:
-            params["year"] = year
-
-        response = session.get(
-            "https://api.themoviedb.org/3/search/movie",
-            params=params,
-            timeout=(10, 25)
-        )
-
-        response.raise_for_status()
-
-        return response.json().get("results", [])
-
-    try:
-
-        all_results = []
-        seen_ids = set()
-
-        # Try original title and alternate title.
-        for search_title in search_titles:
-
-            results = search_tmdb(
-                search_title,
-                expected_year
-            )
-
-            # Retry without year if no results.
-            if not results:
-                time.sleep(0.3)
-                results = search_tmdb(search_title)
-
-            for movie in results:
-
-                movie_id = movie.get("id")
-
-                if movie_id not in seen_ids:
-                    all_results.append(movie)
-                    seen_ids.add(movie_id)
-
-        normalized = normalize_title(clean_title)
-
-        # Match titles while ignoring article placement,
-        # punctuation and spacing.
-        matching_movies = [
-            movie for movie in all_results
-            if normalize_title(
-                movie.get("title", "")
-            ) == normalized
-        ]
-
-        # Keep the release-year check strict.
-        if expected_year:
-
-            matching_movies = [
-                movie for movie in matching_movies
-                if movie.get(
-                    "release_date", ""
-                ).startswith(expected_year)
-            ]
-
-        if not matching_movies:
-
-            cache_result(title, "not_found")
+        if age < 600:
             return None
 
-        poster_matches = [
-            movie for movie in matching_movies
-            if movie.get("poster_path")
-        ]
+        if age < 604800:
+            return None
 
-        selected = (
-            poster_matches[0]
-            if poster_matches
-            else matching_movies[0]
-        )
+    year_match = re.search(r"\((\d{4})\)$", str(title))
+    movie_year = int(year_match.group(1)) if year_match else None
 
-        poster_path = selected.get("poster_path")
-        release_date = selected.get("release_date", "")
+    for search_title in get_search_titles(title):
 
-        movie_data = {
-            "tmdb_id": selected.get("id"),
-            "poster": (
-                TMDB_IMAGE_URL + poster_path
-                if poster_path else None
-            ),
-            "overview": selected.get("overview") or
-                        "Description unavailable.",
-            "year": release_date[:4] or "Year unavailable",
-            "rating": selected.get("vote_average", 0)
-        }
+        try:
 
-        cache_result(
-            title,
-            "success",
-            movie=movie_data
-        )
-
-        return movie_data
-
-    except requests.RequestException as error:
-
-        error_message = str(error)
-
-        if getattr(error, "response", None) is not None:
-            error_message += (
-                f" | HTTP {error.response.status_code}: "
-                f"{error.response.text[:200]}"
+            response = http.get(
+                "https://api.themoviedb.org/3/search/movie",
+                params={
+                    "api_key": TMDB_API_KEY,
+                    "query": search_title,
+                    "year": movie_year
+                },
+                timeout=10
             )
 
-        cache_result(
-            title,
-            "error",
-            message=error_message
-        )
+            if response.status_code != 200:
+                continue
 
-        return {"error": error_message}
+            results = response.json().get("results", [])
 
-    except (ValueError, KeyError) as error:
+            for result in results:
 
-        return {"error": str(error)}
-
-
-# ==================================================
-# 7. POPULAR MOVIES
-# ==================================================
-
-@st.cache_data
-def get_popular_movies():
-
-    movies = rec.get_all_movies().copy()
-
-    if not RATINGS_FILE.exists():
-        return movies.head(8)
-
-    try:
-
-        ratings = pd.read_csv(RATINGS_FILE)
-
-        required_columns = {"movieId", "rating"}
-
-        if not required_columns.issubset(ratings.columns):
-            return movies.head(8)
-
-        ratings["rating"] = pd.to_numeric(
-            ratings["rating"],
-            errors="coerce"
-        )
-
-        ratings = ratings.dropna(
-            subset=["movieId", "rating"]
-        )
-
-        stats = ratings.groupby("movieId").agg(
-            vote_count=("rating", "count"),
-            average_rating=("rating", "mean")
-        ).reset_index()
-
-        if stats.empty:
-            return movies.head(8)
-
-        global_average = ratings["rating"].mean()
-        minimum_votes = stats["vote_count"].quantile(0.70)
-
-        stats["popularity_score"] = (
-            (
-                stats["vote_count"] /
-                (stats["vote_count"] + minimum_votes)
-            ) * stats["average_rating"]
-            +
-            (
-                minimum_votes /
-                (stats["vote_count"] + minimum_votes)
-            ) * global_average
-        )
-
-        popular = movies.merge(
-            stats,
-            on="movieId",
-            how="inner"
-        )
-
-        popular = popular.sort_values(
-            "popularity_score",
-            ascending=False
-        )
-
-        return popular.head(8).reset_index(drop=True)
-
-    except Exception:
-        return movies.head(8)
-
-
-# ==================================================
-# 8. CUSTOM DESIGN
-# ==================================================
-
-st.markdown(
-    """
-    <style>
-
-    .stApp {
-        background: #101010;
-        color: white;
-    }
-
-    section[data-testid="stSidebar"] {
-        background: #1b1b1b;
-    }
-
-    h1, h2, h3 {
-        color: white;
-    }
-
-    .hero {
-        background: linear-gradient(110deg, #761414, #202020);
-        padding: 30px;
-        border-radius: 14px;
-        margin-bottom: 25px;
-    }
-
-    .hero h1 {
-        color: white;
-        font-size: 42px;
-    }
-
-    .hero p {
-        color: #dddddd;
-        font-size: 17px;
-    }
-
-    .poster-placeholder {
-        height: 350px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        background: #292929;
-        border-radius: 8px;
-        color: #aaa;
-        font-size: 18px;
-        text-align: center;
-    }
-
-    .featured-description {
-        color: #cccccc;
-        font-size: 16px;
-        line-height: 1.6;
-    }
-
-    </style>
-    """,
-    unsafe_allow_html=True
-)
-
-
-# ==================================================
-# 9. HEADER
-# ==================================================
-
-st.markdown(
-    """
-    <div class="hero">
-        <h1>🎬 CineMatch</h1>
-        <p>Discover movies that match your taste.</p>
-    </div>
-    """,
-    unsafe_allow_html=True
-)
-
-if not TMDB_API_KEY:
-    st.error(
-        "TMDb API key missing. Check .streamlit/secrets.toml."
-    )
-
-
-# ==================================================
-# 10. MOVIE CARD DISPLAY
-# ==================================================
-
-def display_movies(data):
-
-    if data.empty:
-        st.info("No movies found.")
-        return
-
-    for start in range(0, len(data), 4):
-
-        columns = st.columns(4)
-        batch = data.iloc[start:start + 4]
-
-        for column, (_, movie) in zip(columns, batch.iterrows()):
-
-            with column:
-
-                title = str(movie["title"])
-
-                genres_text = str(
-                    movie.get("genres", "Genres unavailable")
+                tmdb_title = normalize_title(
+                    result.get("title", "")
                 )
 
-                details = get_tmdb_movie(title)
+                original_title = normalize_title(
+                    result.get("original_title", "")
+                )
 
-                with st.container(border=True):
+                expected_title = normalize_title(title)
 
-                    if details and details.get("poster"):
+                if expected_title not in (
+                    tmdb_title,
+                    original_title
+                ):
+                    continue
 
-                        st.image(
-                            details["poster"],
-                            use_container_width=True
-                        )
+                release_date = result.get("release_date", "")
 
-                    else:
+                if movie_year and release_date:
 
-                        st.markdown(
-                            '<div class="poster-placeholder">'
-                            '🎬 Poster unavailable'
-                            '</div>',
-                            unsafe_allow_html=True
-                        )
+                    try:
+                        result_year = int(release_date[:4])
 
-                    st.markdown(f"**{title}**")
+                        if result_year != movie_year:
+                            continue
 
-                    if details and not details.get("error"):
+                    except ValueError:
+                        continue
 
-                        st.caption(
-                            f"📅 {details['year']} | "
-                            f"⭐ {details['rating']:.1f}/10"
-                        )
+                cache_result(cache_key, result)
 
-                        st.write(details["overview"])
+                return result
 
-                    elif details and details.get("error"):
+        except requests.RequestException:
+            continue
 
-                        st.caption("TMDb lookup temporarily failed.")
+    cache_result(cache_key, None)
 
-                    else:
-
-                        st.caption("No matching TMDb movie found.")
-
-                    st.caption(f"🎭 {genres_text}")
+    return None
 
 
-# ==================================================
-# 11. LOAD MOVIE DATA
-# ==================================================
+# ==========================================
+# POPULAR MOVIES
+# ==========================================
+
+def get_popular_movies():
+
+    ratings = pd.read_csv(
+        BASE_DIR / "data" / "ratings.csv"
+    )
+
+    movies = rec.get_all_movies()
+
+    popularity = (
+        ratings.groupby("movieId")
+        .agg(
+            average_rating=("rating", "mean"),
+            rating_count=("rating", "count")
+        )
+        .reset_index()
+    )
+
+    popularity = popularity[
+        popularity["rating_count"] >= 50
+    ]
+
+    popularity = popularity.sort_values(
+        ["average_rating", "rating_count"],
+        ascending=False
+    )
+
+    popular = popularity.merge(
+        movies,
+        on="movieId",
+        how="inner"
+    )
+
+    return popular.head(10)
+
+
+# ==========================================
+# CUSTOM CSS
+# ==========================================
+
+st.markdown("""
+<style>
+
+.stApp {
+    background-color: #141414;
+    color: white;
+}
+
+section[data-testid="stSidebar"] {
+    background-color: #1f1f1f;
+}
+
+h1, h2, h3 {
+    color: white;
+}
+
+.stButton button {
+    background-color: #e50914;
+    color: white;
+    border-radius: 6px;
+    border: none;
+}
+
+.stButton button:hover {
+    background-color: #b20710;
+    color: white;
+}
+
+</style>
+""", unsafe_allow_html=True)
+
+
+# ==========================================
+# LOGIN AND REGISTRATION
+# ==========================================
+
+if st.session_state.logged_in_user is None:
+
+    st.title("🎬 CineMatch")
+    st.subheader("Your personal movie recommendation platform")
+
+    login_tab, register_tab = st.tabs(
+        ["Login", "Create Account"]
+    )
+
+    with login_tab:
+
+        st.subheader("Welcome Back")
+
+        login_username = st.text_input(
+            "Username",
+            key="login_username"
+        )
+
+        login_password = st.text_input(
+            "Password",
+            type="password",
+            key="login_password"
+        )
+
+        if st.button("Login", use_container_width=True):
+
+            user = db.login_user(
+                login_username.strip(),
+                login_password
+            )
+
+            if user:
+
+                if isinstance(user, dict):
+
+                    current_user = user.copy()
+
+                    current_user.setdefault(
+                        "username",
+                        login_username.strip()
+                    )
+
+                else:
+
+                    current_user = {
+                        "user_id": int(user),
+                        "username": login_username.strip()
+                    }
+
+                st.session_state.logged_in_user = current_user
+
+                st.success("Login successful!")
+                st.rerun()
+
+            else:
+
+                st.error("Invalid username or password.")
+
+    with register_tab:
+
+        st.subheader("Create Your Account")
+
+        register_username = st.text_input(
+            "Choose a username",
+            key="register_username"
+        )
+
+        register_password = st.text_input(
+            "Choose a password",
+            type="password",
+            key="register_password"
+        )
+
+        confirm_password = st.text_input(
+            "Confirm password",
+            type="password",
+            key="confirm_password"
+        )
+
+        if st.button("Create Account", use_container_width=True):
+
+            if register_password != confirm_password:
+
+                st.error("Passwords do not match.")
+
+            else:
+
+                success, message = db.register_user(
+                    register_username,
+                    register_password
+                )
+
+                if success:
+                    st.success(message)
+                else:
+                    st.error(message)
+
+    st.stop()
+
+
+# ==========================================
+# LOGGED-IN USER
+# ==========================================
+
+current_user = st.session_state.logged_in_user
+user_id = int(current_user["user_id"])
+
+st.sidebar.title("My Account")
+
+st.sidebar.success(
+    f"Logged in as: {current_user['username']}"
+)
+
+if st.sidebar.button("Logout", use_container_width=True):
+
+    st.session_state.logged_in_user = None
+    st.rerun()
+
+
+# ==========================================
+# HEADER
+# ==========================================
+
+st.title("🎬 CineMatch")
+
+st.markdown(
+    "Discover movies you'll love. "
+    "Explore, rate and get personalized recommendations."
+)
+
+st.divider()
+
+
+# ==========================================
+# MOVIE DATA
+# ==========================================
 
 movies = rec.get_all_movies()
 genres = rec.get_available_genres()
 popular_movies = get_popular_movies()
 
 
-# ==================================================
-# 12. SIDEBAR
-# ==================================================
+# ==========================================
+# DISPLAY MOVIE CARDS
+# ==========================================
 
-st.sidebar.title("Explore")
+def display_movies(data):
 
-user_id = st.sidebar.number_input(
-    "User ID",
-    min_value=1,
-    value=1,
-    step=1
+    if data is None or len(data) == 0:
+
+        st.info("No movies found.")
+        return
+
+    columns = st.columns(5)
+
+    for index, (_, movie) in enumerate(data.iterrows()):
+
+        with columns[index % 5]:
+
+            title = movie["title"]
+            tmdb_data = get_tmdb_movie(title)
+
+            poster_path = (
+                tmdb_data.get("poster_path")
+                if tmdb_data else None
+            )
+
+            if poster_path:
+
+                st.image(
+                    TMDB_IMAGE_URL + poster_path,
+                    use_container_width=True
+                )
+
+            else:
+
+                st.markdown(
+                    """
+                    <div style="
+                        height:260px;
+                        background:#292929;
+                        display:flex;
+                        align-items:center;
+                        justify-content:center;
+                        border-radius:8px;
+                        color:#999;
+                    ">
+                        🎬 No Poster Available
+                    </div>
+                    """,
+                    unsafe_allow_html=True
+                )
+
+            st.markdown(f"**{title}**")
+
+            if tmdb_data:
+
+                overview = tmdb_data.get("overview", "")
+
+                if overview:
+
+                    st.caption(
+                        overview[:150] + (
+                            "..." if len(overview) > 150 else ""
+                        )
+                    )
+
+                release_date = tmdb_data.get(
+                    "release_date", ""
+                )
+
+                if release_date:
+                    st.caption(f"Year: {release_date[:4]}")
+
+                vote_average = tmdb_data.get("vote_average")
+
+                if vote_average:
+                    st.caption(f"⭐ {vote_average}/10")
+
+            if "genres" in movie.index:
+
+                st.caption(
+                    str(movie["genres"]).replace("|", ", ")
+                )
+
+
+# ==========================================
+# SIDEBAR SEARCH AND FILTERS
+# ==========================================
+
+st.sidebar.divider()
+st.sidebar.subheader("Explore Movies")
+
+search_query = st.sidebar.text_input("Search movie")
+
+selected_genres = st.sidebar.multiselect(
+    "Filter by genre",
+    genres
 )
 
-search = st.sidebar.text_input("Search movies")
+filtered_movies = movies.copy()
 
-genre = st.sidebar.selectbox(
-    "Choose genre",
-    ["All Genres"] + genres
-)
+if search_query:
+
+    filtered_movies = filtered_movies[
+        filtered_movies["title"].str.contains(
+            search_query,
+            case=False,
+            na=False
+        )
+    ]
+
+if selected_genres:
+
+    genre_pattern = "|".join(
+        re.escape(genre)
+        for genre in selected_genres
+    )
+
+    filtered_movies = filtered_movies[
+        filtered_movies["genres"].str.contains(
+            genre_pattern,
+            case=False,
+            na=False
+        )
+    ]
 
 
-# ==================================================
-# 13. FEATURED MOVIE
-# ==================================================
+# ==========================================
+# FEATURED MOVIE
+# ==========================================
 
-st.divider()
+st.header("Featured Movie")
 
-st.subheader("⭐ Featured Movie")
-
-if not popular_movies.empty:
+if len(popular_movies) > 0:
 
     featured = popular_movies.iloc[0]
-    featured_title = str(featured["title"])
-    featured_details = get_tmdb_movie(featured_title)
 
-    image_col, info_col = st.columns([1, 2])
+    featured_data = get_tmdb_movie(
+        featured["title"]
+    )
 
-    with image_col:
+    col1, col2 = st.columns([1, 2])
 
-        if featured_details and featured_details.get("poster"):
+    with col1:
+
+        if featured_data and featured_data.get("poster_path"):
 
             st.image(
-                featured_details["poster"],
+                TMDB_IMAGE_URL + featured_data["poster_path"],
                 use_container_width=True
             )
 
-        else:
+    with col2:
 
-            st.markdown(
-                '<div class="poster-placeholder">'
-                '🎬 Poster unavailable'
-                '</div>',
-                unsafe_allow_html=True
+        st.subheader(featured["title"])
+
+        if featured_data:
+
+            st.write(
+                featured_data.get(
+                    "overview",
+                    "Discover this movie on CineMatch."
+                )
             )
 
-    with info_col:
-
-        st.markdown(f"## {featured_title}")
-
-        st.caption(
-            f"🎭 {featured.get('genres', 'Genres unavailable')}"
+        st.write(
+            f"⭐ MovieLens average rating: "
+            f"{featured['average_rating']:.2f}/5"
         )
-
-        if featured_details and not featured_details.get("error"):
-
-            st.caption(
-                f"📅 {featured_details['year']} | "
-                f"⭐ {featured_details['rating']:.1f}/10"
-            )
-
-            st.markdown(
-                f'<div class="featured-description">'
-                f'{featured_details["overview"]}'
-                f'</div>',
-                unsafe_allow_html=True
-            )
-
-        st.caption(
-            "A featured pick from the CineMatch movie collection."
-        )
-
-
-# ==================================================
-# 14. POPULAR MOVIES
-# ==================================================
 
 st.divider()
 
-st.subheader("🔥 Popular on CineMatch")
 
-st.caption(
-    "Movies ranked using MovieLens ratings and rating activity."
-)
+# ==========================================
+# POPULAR MOVIES
+# ==========================================
 
+st.header("🔥 Popular on CineMatch")
 display_movies(popular_movies)
 
-
-# ==================================================
-# 15. FILTER MOVIES
-# ==================================================
-
-filtered = movies.copy()
-
-if search.strip():
-
-    filtered = filtered[
-        filtered["title"].str.contains(
-            search.strip(),
-            case=False,
-            regex=False,
-            na=False
-        )
-    ]
-
-if genre != "All Genres":
-
-    filtered = filtered[
-        filtered["genres"].str.contains(
-            genre,
-            regex=False,
-            na=False
-        )
-    ]
+st.divider()
 
 
-# ==================================================
-# 16. EXPLORE MOVIES
-# ==================================================
+# ==========================================
+# EXPLORE MOVIES
+# ==========================================
+
+st.header("🔎 Explore Movies")
+
+st.caption(
+    f"{len(filtered_movies)} movies found"
+)
+
+display_movies(
+    filtered_movies.head(20)
+)
 
 st.divider()
 
-st.subheader("🍿 Explore Movies")
 
-st.caption(f"{len(filtered):,} movies found")
+# ==========================================
+# RATE A MOVIE
+# ==========================================
 
-display_movies(filtered.head(24))
-
-
-# ==================================================
-# 17. PERSONALIZED RECOMMENDATIONS
-# ==================================================
-
-st.divider()
-
-st.subheader("✨ Recommended for You")
+st.header("⭐ Rate a Movie")
 
 st.write(
-    "Choose a movie you enjoy to discover recommendations "
-    "based on your preferences."
+    "Rate movies you've watched. "
+    "Your ratings are saved to your CineMatch account."
 )
 
-movie_options = movies["title"].dropna().tolist()
-
-selected_movie = st.selectbox(
-    "Select a movie you enjoy",
-    movie_options
+movie_titles = (
+    movies["title"]
+    .dropna()
+    .drop_duplicates()
+    .sort_values()
+    .tolist()
 )
 
-if st.button("Find My Recommendations", type="primary"):
+if movie_titles:
 
-    with st.spinner("Finding your recommendations..."):
+    rate_movie_title = st.selectbox(
+        "Choose a movie",
+        movie_titles,
+        key="rate_movie_title"
+    )
 
-        recommendations = rec.get_hybrid_recommendations(
+    selected_movie_row = movies[
+        movies["title"] == rate_movie_title
+    ].iloc[0]
+
+    selected_movie_id = int(
+        selected_movie_row["movieId"]
+    )
+
+    existing_ratings = db.get_user_ratings(user_id)
+
+    existing_rating_map = {
+        int(movie_id): float(rating)
+        for movie_id, rating in existing_ratings
+    }
+
+    previous_rating = existing_rating_map.get(
+        selected_movie_id,
+        5.0
+    )
+
+    rating_value = st.select_slider(
+        "Your rating",
+        options=[
+            0.5, 1.0, 1.5, 2.0, 2.5,
+            3.0, 3.5, 4.0, 4.5, 5.0
+        ],
+        value=previous_rating,
+        format_func=lambda value: f"{value:.1f} ⭐",
+        key=f"rating_{selected_movie_id}"
+    )
+
+    if selected_movie_id in existing_rating_map:
+
+        st.caption(
+            f"Your previous rating: {previous_rating:.1f}/5"
+        )
+
+    if st.button("Save Rating", use_container_width=True):
+
+        success = db.save_rating(
             user_id,
-            selected_movie,
-            top_n=10
+            selected_movie_id,
+            float(rating_value)
         )
 
-    if recommendations.empty:
+        if success:
 
-        st.warning(
-            "No recommendations found. Please check your User ID."
-        )
+            st.success("Your rating has been saved!")
+            st.rerun()
+
+        else:
+
+            st.error("Could not save your rating.")
+
+else:
+
+    st.info("No movies available to rate.")
+
+st.divider()
+
+
+# ==========================================
+# MY RATINGS
+# ==========================================
+
+st.header("📚 My Ratings")
+
+user_ratings = db.get_user_ratings(user_id)
+
+if user_ratings:
+
+    ratings_df = pd.DataFrame(
+        user_ratings,
+        columns=["movieId", "Your Rating"]
+    )
+
+    ratings_df["movieId"] = ratings_df["movieId"].astype(int)
+
+    my_ratings = ratings_df.merge(
+        movies[["movieId", "title", "genres"]],
+        on="movieId",
+        how="left"
+    )
+
+    my_ratings["Your Rating"] = my_ratings[
+        "Your Rating"
+    ].apply(lambda value: f"{value:.1f}/5 ⭐")
+
+    my_ratings = my_ratings[
+        ["title", "Your Rating", "genres"]
+    ].rename(
+        columns={
+            "title": "Movie",
+            "genres": "Genres"
+        }
+    )
+
+    my_ratings = my_ratings.sort_values("Movie")
+
+    st.caption(
+        f"You have rated {len(my_ratings)} movies."
+    )
+
+    st.dataframe(
+        my_ratings,
+        use_container_width=True,
+        hide_index=True
+    )
+
+else:
+
+    st.info(
+        "You haven't rated any movies yet. "
+        "Save your first rating above!"
+    )
+
+st.divider()
+
+
+# ==========================================
+# FAVOURITE GENRES
+# ==========================================
+
+st.header("❤️ Favourite Genres")
+
+st.write(
+    "Choose your favourite movie genres. "
+    "CineMatch will save these preferences to your account."
+)
+
+saved_genres = db.get_preferences(user_id)
+
+genre_widget_key = f"genre_preferences_{user_id}"
+
+if genre_widget_key not in st.session_state:
+    st.session_state[genre_widget_key] = saved_genres
+
+selected_favourite_genres = st.multiselect(
+    "Select your favourite genres",
+    options=genres,
+    key=genre_widget_key,
+    placeholder="Choose genres you enjoy..."
+)
+
+if st.button(
+    "Save Favourite Genres",
+    use_container_width=True
+):
+
+    success = db.save_preferences(
+        user_id,
+        selected_favourite_genres
+    )
+
+    if success:
+
+        st.success("Your favourite genres have been saved!")
+        st.rerun()
 
     else:
 
-        st.success("Your recommendations are ready!")
+        st.error("Could not save your genre preferences.")
 
-        display_movies(recommendations)
+if saved_genres:
 
+    st.caption(
+        "Previously saved: " + ", ".join(saved_genres)
+    )
 
-# ==================================================
-# 18. CACHE STATISTICS
-# ==================================================
+else:
 
-st.divider()
-
-successful = sum(
-    1 for item in movie_cache.values()
-    if item.get("status") == "success"
-)
-
-st.caption(
-    f"🎬 Movie metadata cached: {successful:,}"
-)
-
-
-# ==================================================
-# 19. FOOTER
-# ==================================================
+    st.info(
+        "You haven't selected any favourite genres yet."
+    )
 
 st.divider()
 
-st.caption(
-    "CineMatch | Personalized Movie Recommendation System"
+
+# ==========================================
+# PERSONALIZED RECOMMENDATIONS
+# ==========================================
+
+st.header("🎯 Personalized Recommendations")
+
+st.write(
+    "Get recommendations based on your CineMatch ratings "
+    "and favourite genres."
 )
 
+if not user_ratings and not saved_genres:
+
+    st.info(
+        "Start by rating some movies or selecting your "
+        "favourite genres. CineMatch will use them to "
+        "personalize your recommendations."
+    )
+
+if movie_titles:
+
+    selected_movie = st.selectbox(
+        "Choose a movie you like",
+        movie_titles,
+        key="recommendation_movie"
+    )
+
+    if st.button(
+        "Get Recommendations",
+        use_container_width=True
+    ):
+
+        with st.spinner("Finding movies you'll love..."):
+
+            try:
+
+                recommendations = rec.get_personalized_recommendations(
+                    user_id,
+                    selected_movie,
+                    top_n=10
+                )
+
+                if (
+                    recommendations is not None
+                    and not recommendations.empty
+                ):
+
+                    st.subheader("Recommended For You")
+
+                    display_movies(recommendations)
+
+                else:
+
+                    st.warning(
+                        "No recommendations found. "
+                        "Try another reference movie or rate more movies."
+                    )
+
+            except Exception as error:
+
+                st.error(
+                    "Something went wrong while generating "
+                    "recommendations."
+                )
+
+                st.exception(error)
+
+else:
+
+    st.info("No movies available for recommendations.")
+
+
+# ==========================================
+# FOOTER
+# ==========================================
+
+st.divider()
+
 st.caption(
-    "This product uses the TMDB API but is not endorsed "
-    "or certified by TMDB. Movie metadata provided by TMDB."
+    "CineMatch | Discover. Rate. Recommend. 🎬"
 )
