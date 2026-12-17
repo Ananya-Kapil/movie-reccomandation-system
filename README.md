@@ -1,158 +1,163 @@
-CineMatch is a content-based movie recommendation system built using Python, Pandas, and Scikit-learn. It recommends movies with similar genres by applying TF-IDF vectorization and Cosine Similarity on the MovieLens dataset.
+# 🎬 CineMatch – Personalized Movie Recommendation System
 
-✨ Features
-🎥 Search movies by title
-🤖 Content-based recommendation engine
-📊 Uses TF-IDF for genre vectorization
-📐 Computes similarity using Cosine Similarity
-⚡ Fast command-line interface
-🗂️ Built on the MovieLens dataset
-🧠 How It Works
-User enters a movie
-        │
-        ▼
-Search movie in dataset
-        │
-        ▼
-Convert genres into vectors (TF-IDF)
-        │
-        ▼
-Calculate similarity scores
-        │
-        ▼
-Sort movies by similarity
-        │
-        ▼
-Display Top 5 Recommendations
-🛠️ Tech Stack
-Python
-Pandas
-Scikit-learn
-TF-IDF Vectorizer
-Cosine Similarity
-MovieLens Dataset
-📂 Project Structure
+CineMatch is a Netflix-inspired movie recommendation platform built with Python and Streamlit. It helps users discover movies through personalized recommendations based on movie similarity, saved ratings, and genre preferences.
+
+## ✨ Features
+
+- **User Authentication:** Register, log in, and manage individual accounts.
+- **Personalized Recommendations:** Discover movies based on your ratings and preferences.
+- **Hybrid Recommendation Engine:** Combines content-based filtering, collaborative filtering, SVD, and genre-based scoring.
+- **Movie Search:** Search movies by title.
+- **Genre Filtering:** Explore movies by genre.
+- **Movie Information:** View posters, descriptions, release years, and ratings using TMDb metadata.
+- **Movie Ratings:** Rate movies and save your ratings.
+- **Favourite Genres:** Save and update your preferred genres.
+- **Persistent Storage:** Store user accounts, ratings, and preferences using SQLite.
+
+## 🧠 Recommendation System
+
+CineMatch incorporates multiple recommendation techniques:
+
+1. **Content-Based Filtering:** Uses TF-IDF and cosine similarity to identify movies with similar genres.
+2. **Collaborative Filtering:** Uses similarities between users to generate recommendations.
+3. **Singular Value Decomposition (SVD):** Uses matrix factorization to estimate user preferences.
+4. **Genre-Based Recommendations:** Uses genre preferences to improve movie discovery.
+5. **Personalized Scoring:** Uses ratings and saved genre preferences from individual CineMatch accounts.
+
+The original MovieLens recommendation engine and the account-based CineMatch personalization system are separate components.
+
+## 🛠️ Tech Stack
+
+| Technology | Purpose |
+|---|---|
+| Python | Core programming language |
+| Streamlit | Web application interface |
+| Pandas | Data processing |
+| NumPy | Numerical operations |
+| Scikit-learn | TF-IDF and similarity calculations |
+| Scikit-Surprise | Collaborative filtering and SVD |
+| SQLite | User accounts, ratings, preferences |
+| TMDb API | Movie posters and metadata |
+
+## 📂 Project Structure
+
+```text
 CineMatch/
 │
-├── data/
-│   └── movies.csv
-│
+├── app.py
 ├── main.py
 ├── recommender.py
+├── database.py
 ├── requirements.txt
-└── README.md
-🚀 Installation
-Clone the repository:
+├── README.md
+├── .gitignore
+│
+├── assets/
+│
+├── data/
+│   ├── movies.csv
+│   ├── ratings.csv
+│   └── ...
+│
+└── test_*.py
+```
 
-git clone https://github.com/Ananya-Kapil/CineMatch.git
-Move into the project directory:
+## 🚀 Installation and Setup
 
-cd CineMatch
-Install dependencies:
+### 1. Clone the repository
 
+```bash
+git clone https://github.com/Ananya-Kapil/movie-reccomandation-system.git
+```
+
+### 2. Navigate to the project directory
+
+```bash
+cd movie-reccomandation-system
+```
+
+### 3. Create a virtual environment
+
+```bash
+python -m venv venv
+```
+
+Activate it:
+
+**Windows:**
+```bash
+venv\Scripts\activate
+```
+
+### 4. Install dependencies
+
+```bash
 pip install -r requirements.txt
-Run the application:
+```
 
-python main.py
-💻 Sample Output
+### 5. Configure TMDb API
 
+Create a `.streamlit/secrets.toml` file and add your TMDb API key:
 
+```toml
+TMDB_API_KEY = "your_tmdb_api_key"
+```
 
+Keep this file private. Never upload API keys or secrets to GitHub.
 
-```text ======================================== 🎬 Movie Recommendation System ========================================
-Enter a movie name: Toy Story
+### 6. Run CineMatch
 
-Top 5 Recommendations
+```bash
+streamlit run app.py
+```
 
-Toy Story 2 (1999)
-A Bug's Life (1998)
-Monsters, Inc. (2001)
-Antz (1998)
-Finding Nemo (2003)
+The application will open in your browser.
 
----
+## 📊 Model Evaluation
 
-## 📚 Dataset
+The hybrid recommendation model was evaluated using a held-out test dataset.
 
-This project uses the **MovieLens Latest Small Dataset**, which contains thousands of movies and their genres for building recommendation systems.
+| Metric | Result |
+|---|---:|
+| Precision@10 | 0.0664 |
+| Recall@10 | 0.0581 |
+| NDCG@10 | 0.0831 |
+| Users Evaluated | 596 |
 
----
+These results represent the offline hybrid model evaluation, not a live evaluation of individual CineMatch accounts.
 
-## 🎯 Learning Outcomes
+## 🗄️ Database
 
-Through this project, I learned:
+CineMatch uses SQLite to store:
 
-- Content-Based Recommendation Systems
-- Text Vectorization using TF-IDF
-- Cosine Similarity
-- Data Manipulation with Pandas
-- Building a Python CLI application
+- User account information
+- Securely hashed passwords
+- Movie ratings
+- Favourite genre preferences
 
----
+Passwords are hashed using PBKDF2-HMAC-SHA256 with individual salts.
+
+## 🧪 Testing
+
+The project includes scripts for evaluating and testing:
+
+- Hybrid recommendation performance
+- SVD model performance
+- Recommendation quality
+- Rating functionality
 
 ## 🔮 Future Improvements
 
-- 🎨 Streamlit Web Interface
-- ⭐ Recommendations based on user ratings
-- 🎭 Multi-feature recommendations (genres + tags + cast)
-- 🔍 Smarter movie search with suggestions
-- ❤️ Save favorite movies
-
----
+- Enhanced movie discovery interface
+- Trailer integration
+- My List and watchlist functionality
+- Improved recommendation personalization
+- Additional recommendation evaluation
 
 ## 👩‍💻 Author
 
 **Ananya Kapil**
 
-If you like this project, consider ⭐ starring the repository!
-
 ---
-About
 
-A content-based Movie Recommendation System that recommends similar movies using TF-IDF vectorization and cosine similarity. Built with Python, Pandas, and Scikit-learn using the MovieLens dataset, featuring a simple command-line interface for searching and exploring movie recommendations.
 
-Resources
-Readme
-Activity
-Stars
-1 star
-Watchers
-0 watching
-Forks
-0 forks
-Releases
-No releases published
-Create a new release
-Packages
-No packages published
-Publish your first package
-Contributors
-1
- (1)
-@Ananya-Kapil
-Ananya-KapilAnanya Kapil
-Languages
-Python
-100%
-Suggested workflows
-Based on your tech stack
-
-Publish Python Package logo
-Publish Python Package
-Publish a Python Package to PyPI on release.
-By GitHub Actions
-Django logo
-Django
-Build and Test a Django Project
-By GitHub Actions
-Pylint logo
-Pylint
-Lint a Python application with pylint.
-By GitHub Actions
-More workflows
-Footer
-© 2026 GitHub, Inc.
-Footer navigation
-Terms
-Privacy
-Security
