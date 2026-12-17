@@ -6,3 +6,6 @@ venv/
 .vscode/
 .idea/
 .pytest_cache/
+.streamlit/secrets.toml
+data/tmdb_cache.json
+data/cinematch.db

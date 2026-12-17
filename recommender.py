@@ -1,4 +1,5 @@
 
+
 from pathlib import Path
 
 import numpy as np
@@ -8,9 +9,9 @@ from sklearn.metrics.pairwise import cosine_similarity
 from surprise import Dataset, Reader, SVD
 
 
-# --------------------------------------------------
+# ==================================================
 # CONFIGURATION
-# --------------------------------------------------
+# ==================================================
 
 CONTENT_WEIGHT = 0.05
 COLLAB_WEIGHT = 0.20
@@ -27,9 +28,9 @@ MAX_SIMILAR_USERS = 50
 MIN_COLLAB_SUPPORT = 3
 
 
-# --------------------------------------------------
+# ==================================================
 # LOAD DATA
-# --------------------------------------------------
+# ==================================================
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -57,18 +58,18 @@ if ratings.empty:
     raise ValueError("No matching movie ratings found in the CSV files.")
 
 
-# --------------------------------------------------
+# ==================================================
 # CONTENT-BASED MODEL
-# --------------------------------------------------
+# ==================================================
 
 tfidf = TfidfVectorizer(token_pattern=r"[^|]+")
 tfidf_matrix = tfidf.fit_transform(movies["genres"])
 movie_similarity = cosine_similarity(tfidf_matrix)
 
 
-# --------------------------------------------------
+# ==================================================
 # COLLABORATIVE FILTERING MODEL
-# --------------------------------------------------
+# ==================================================
 
 rating_matrix = ratings.pivot_table(
     index="userId",
@@ -90,13 +91,12 @@ centered_matrix = centered_matrix.where(
 )
 
 user_similarity = cosine_similarity(centered_matrix.values)
-
 np.fill_diagonal(user_similarity, 0)
 
 
-# --------------------------------------------------
+# ==================================================
 # SVD MODEL
-# --------------------------------------------------
+# ==================================================
 
 reader = Reader(rating_scale=(0.5, 5.0))
 
@@ -120,9 +120,9 @@ svd_model.fit(trainset)
 print("Movie recommendation models loaded successfully!")
 
 
-# --------------------------------------------------
+# ==================================================
 # HELPER FUNCTIONS
-# --------------------------------------------------
+# ==================================================
 
 def _find_movie(movie_name):
     """Find a movie using exact or partial title matching."""
@@ -226,7 +226,6 @@ def _print_recommendations(results, score_name="Score"):
     print("\nRecommended movies:")
 
     for number, (_, row) in enumerate(results.iterrows(), start=1):
-
         if score_name in row.index:
             print(
                 f"{number}. {row['title']} "
@@ -248,9 +247,9 @@ def _normalize_scores(series):
     return pd.Series(0.0, index=series.index)
 
 
-# --------------------------------------------------
+# ==================================================
 # SVD SCORING
-# --------------------------------------------------
+# ==================================================
 
 def _svd_scores(user_id, candidate_ids=None):
     """Predict ratings for candidate movies using SVD."""
@@ -281,9 +280,9 @@ def _svd_scores(user_id, candidate_ids=None):
     return predictions
 
 
-# --------------------------------------------------
+# ==================================================
 # COLLABORATIVE FILTERING SCORING
-# --------------------------------------------------
+# ==================================================
 
 def _collaborative_scores(user_id, candidate_ids=None):
     """Predict ratings using similar users and mean-centered ratings."""
@@ -292,11 +291,9 @@ def _collaborative_scores(user_id, candidate_ids=None):
     similarities = user_similarity[user_position]
 
     similar_positions = np.argsort(similarities)[::-1]
-
     similar_users = []
 
     for position in similar_positions:
-
         similarity = similarities[position]
 
         if similarity <= 0:
@@ -333,11 +330,9 @@ def _collaborative_scores(user_id, candidate_ids=None):
     ]
 
     target_mean = float(user_mean_ratings.loc[user_id])
-
     scores = {}
 
     for movie_id in candidate_ids:
-
         if movie_id not in rating_matrix.columns:
             continue
 
@@ -346,7 +341,6 @@ def _collaborative_scores(user_id, candidate_ids=None):
         support_count = 0
 
         for other_user_id, similarity in similar_users:
-
             rating = rating_matrix.at[
                 other_user_id,
                 movie_id
@@ -383,9 +377,9 @@ def _collaborative_scores(user_id, candidate_ids=None):
     return scores
 
 
-# --------------------------------------------------
+# ==================================================
 # PERSONALIZED USER PROFILE
-# --------------------------------------------------
+# ==================================================
 
 def _user_genre_profile(user_id):
     """Build a genre preference profile from rating history."""
@@ -404,7 +398,6 @@ def _user_genre_profile(user_id):
     genre_rows = []
 
     for _, row in user_ratings.iterrows():
-
         movie_genres = [
             genre
             for genre in str(row["genres"]).split("|")
@@ -430,9 +423,7 @@ def _user_genre_profile(user_id):
         (genre_ratings - 2.5) / 2.5
     ).clip(0, 1)
 
-    return profile.sort_values(
-        ascending=False
-    ).to_dict()
+    return profile.sort_values(ascending=False).to_dict()
 
 
 def show_user_profile(user_id, top_n=5):
@@ -476,7 +467,6 @@ def _genre_preference_scores(user_id, candidate_ids):
     """Calculate how well candidates match the user's genre profile."""
 
     profile = _user_genre_profile(user_id)
-
     scores = {}
 
     candidate_movies = movies[
@@ -484,7 +474,6 @@ def _genre_preference_scores(user_id, candidate_ids):
     ]
 
     for _, movie in candidate_movies.iterrows():
-
         movie_genres = [
             genre
             for genre in str(movie["genres"]).split("|")
@@ -507,12 +496,11 @@ def _genre_preference_scores(user_id, candidate_ids):
     return scores
 
 
-# --------------------------------------------------
+# ==================================================
 # 1. RECOMMEND BY MOVIE
-# --------------------------------------------------
+# ==================================================
 
 def recommend_by_movie(movie_name, top_n=10):
-
     movie_position = _find_movie(movie_name)
 
     if movie_position is None:
@@ -528,7 +516,6 @@ def recommend_by_movie(movie_name, top_n=10):
     results = []
 
     for position in ranked_positions:
-
         row = movies.iloc[position]
 
         if row["movieId"] == selected_movie_id:
@@ -548,12 +535,11 @@ def recommend_by_movie(movie_name, top_n=10):
     )
 
 
-# --------------------------------------------------
+# ==================================================
 # 2. RECOMMEND FOR USER
-# --------------------------------------------------
+# ==================================================
 
 def recommend_for_user(user_id, top_n=10):
-
     user_id = _valid_user(user_id)
 
     if user_id is None:
@@ -581,9 +567,7 @@ def recommend_for_user(user_id, top_n=10):
         [movie_id for movie_id, _ in top_items]
     )
 
-    results["Score"] = results["movieId"].map(
-        score_lookup
-    )
+    results["Score"] = results["movieId"].map(score_lookup)
 
     results = results.sort_values(
         "Score",
@@ -593,12 +577,11 @@ def recommend_for_user(user_id, top_n=10):
     _print_recommendations(results, "Score")
 
 
-# --------------------------------------------------
+# ==================================================
 # 3. SVD RECOMMENDATIONS
-# --------------------------------------------------
+# ==================================================
 
 def recommend_by_svd(user_id, top_n=10):
-
     user_id = _valid_user(user_id)
 
     if user_id is None:
@@ -638,12 +621,11 @@ def recommend_by_svd(user_id, top_n=10):
     )
 
 
-# --------------------------------------------------
+# ==================================================
 # 4. PERSONALIZED HYBRID RECOMMENDATIONS
-# --------------------------------------------------
+# ==================================================
 
 def recommend_hybrid(user_id, movie_name, top_n=10):
-
     user_id = _valid_user(user_id)
 
     if user_id is None:
@@ -674,9 +656,7 @@ def recommend_hybrid(user_id, movie_name, top_n=10):
         print("No unrated movies available.")
         return
 
-    candidate_ids = candidate_movies[
-        "movieId"
-    ].tolist()
+    candidate_ids = candidate_movies["movieId"].tolist()
 
     content_lookup = {
         movies.iloc[position]["movieId"]: float(
@@ -724,17 +704,11 @@ def recommend_hybrid(user_id, movie_name, top_n=10):
         .fillna(0)
     )
 
-    # Normalize recommendation signals to 0-1.
-    for column in [
-        "Content",
-        "Collaborative",
-        "SVD"
-    ]:
+    for column in ["Content", "Collaborative", "SVD"]:
         candidate_movies[column] = _normalize_scores(
             candidate_movies[column]
         )
 
-    # Tuned four-component hybrid scoring.
     candidate_movies["Hybrid Score"] = (
         CONTENT_WEIGHT * candidate_movies["Content"]
         + COLLAB_WEIGHT * candidate_movies["Collaborative"]
@@ -763,16 +737,15 @@ def recommend_hybrid(user_id, movie_name, top_n=10):
     )
 
 
-# --------------------------------------------------
+# ==================================================
 # 5. GENERATE CANDIDATES
-# --------------------------------------------------
+# ==================================================
 
 def generate_candidates(
     user_id,
     movie_name,
     candidate_limit=100
 ):
-
     user_id = _valid_user(user_id)
 
     if user_id is None:
@@ -804,7 +777,7 @@ def generate_candidates(
 
     excluded_ids = rated_ids | {selected_movie_id}
 
-    # Content-based candidates.
+    # Content-based candidates
     content_positions = np.argsort(
         movie_similarity[movie_position]
     )[::-1]
@@ -815,7 +788,7 @@ def generate_candidates(
         if movies.iloc[position]["movieId"] not in excluded_ids
     ]
 
-    # SVD candidates.
+    # SVD candidates
     svd_scores = _svd_scores(user_id)
 
     svd_ids = [
@@ -828,7 +801,7 @@ def generate_candidates(
         if movie_id not in excluded_ids
     ]
 
-    # Collaborative candidates.
+    # Collaborative candidates
     collaborative_scores = _collaborative_scores(user_id)
 
     collaborative_ids = [
@@ -841,7 +814,7 @@ def generate_candidates(
         if movie_id not in excluded_ids
     ]
 
-    # Combine sources and remove duplicates.
+    # Combine sources and remove duplicates
     candidate_ids = []
     seen = set()
 
@@ -857,15 +830,11 @@ def generate_candidates(
     )
 
     for index in range(max_length):
-
         for source in sources:
-
             if index < len(source):
-
                 movie_id = source[index]
 
                 if movie_id not in seen:
-
                     candidate_ids.append(movie_id)
                     seen.add(movie_id)
 
@@ -877,9 +846,7 @@ def generate_candidates(
 
     print(f"\nGenerated {len(candidate_ids)} candidates:")
 
-    results = _movie_details(
-        candidate_ids[:10]
-    )
+    results = _movie_details(candidate_ids[:10])
 
     for number, title in enumerate(
         results["title"],
@@ -893,4 +860,148 @@ def generate_candidates(
     return candidate_ids
 
 
+# ==================================================
+# STREAMLIT WEB APP FUNCTIONS
+# ==================================================
 
+def get_all_movies():
+    """Return a copy of the movie catalogue for the web app."""
+    return movies.copy()
+
+
+def get_available_genres():
+    """Return the sorted list of available genres."""
+    genre_set = set()
+
+    for genre_list in movies["genres"].fillna(""):
+        for genre in str(genre_list).split("|"):
+            if genre and genre != "(no genres listed)":
+                genre_set.add(genre)
+
+    return sorted(genre_set)
+
+
+def get_hybrid_recommendations(user_id, movie_name, top_n=10):
+    """
+    Return hybrid recommendations as a DataFrame.
+
+    This function is designed for Streamlit.
+    It does not call input() or print recommendation results.
+    """
+
+    try:
+        user_id = int(user_id)
+    except (ValueError, TypeError):
+        return pd.DataFrame()
+
+    if user_id not in rating_matrix.index:
+        return pd.DataFrame()
+
+    if not isinstance(movie_name, str) or not movie_name.strip():
+        return pd.DataFrame()
+
+    if (
+        not isinstance(top_n, int)
+        or isinstance(top_n, bool)
+        or top_n <= 0
+    ):
+        return pd.DataFrame()
+
+    # Exact title matching avoids terminal input().
+    matches = movies[
+        movies["title"].astype(str).str.casefold()
+        == movie_name.strip().casefold()
+    ]
+
+    if matches.empty:
+        return pd.DataFrame()
+
+    movie_position = int(matches.index[0])
+
+    selected_movie_id = movies.iloc[
+        movie_position
+    ]["movieId"]
+
+    rated_ids = set(
+        ratings.loc[
+            ratings["userId"] == user_id,
+            "movieId"
+        ]
+    )
+
+    candidate_movies = movies[
+        (~movies["movieId"].isin(rated_ids))
+        & (movies["movieId"] != selected_movie_id)
+    ].copy()
+
+    if candidate_movies.empty:
+        return pd.DataFrame()
+
+    candidate_ids = candidate_movies["movieId"].tolist()
+
+    content_lookup = {
+        movies.iloc[position]["movieId"]: float(
+            movie_similarity[movie_position][position]
+        )
+        for position in range(len(movies))
+    }
+
+    collaborative = _collaborative_scores(
+        user_id,
+        candidate_ids
+    )
+
+    svd = _svd_scores(
+        user_id,
+        candidate_ids
+    )
+
+    genre_preferences = _genre_preference_scores(
+        user_id,
+        candidate_ids
+    )
+
+    candidate_movies["Content"] = (
+        candidate_movies["movieId"]
+        .map(content_lookup)
+        .fillna(0)
+    )
+
+    candidate_movies["Collaborative"] = (
+        candidate_movies["movieId"]
+        .map(collaborative)
+        .fillna(0)
+    )
+
+    candidate_movies["SVD"] = (
+        candidate_movies["movieId"]
+        .map(svd)
+        .fillna(0)
+    )
+
+    candidate_movies["Genre Preference"] = (
+        candidate_movies["movieId"]
+        .map(genre_preferences)
+        .fillna(0)
+    )
+
+    # Normalize the same signals used by the original hybrid model.
+    for column in ["Content", "Collaborative", "SVD"]:
+        candidate_movies[column] = _normalize_scores(
+            candidate_movies[column]
+        )
+
+    # Original tuned hybrid scoring formula.
+    candidate_movies["Hybrid Score"] = (
+        CONTENT_WEIGHT * candidate_movies["Content"]
+        + COLLAB_WEIGHT * candidate_movies["Collaborative"]
+        + SVD_WEIGHT * candidate_movies["SVD"]
+        + GENRE_WEIGHT * candidate_movies["Genre Preference"]
+    )
+
+    return (
+        candidate_movies
+        .sort_values("Hybrid Score", ascending=False)
+        .head(top_n)
+        .reset_index(drop=True)
+    )
